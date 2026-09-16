@@ -1,6 +1,7 @@
 # DSH 数据迁移发布包 —— 使用说明（README）
 
-> 本发布包把 DSH Desktop（DeepSeek Harness）的 C 盘数据迁到数据盘（junction 方式，应用无感知）。
+> 本发布包把 DSH Desktop（DeepSeek Harness）的 C 盘数据迁到数据盘（Symbolic Link 方式，应用无感知）。
+> DSH 0.9.0+ 要求 Symbolic Link（旧版可用 junction）。
 > 发布包共 3 个文件，覆盖"想弄懂原理"到"只想一键执行"的所有人群。
 
 ---
@@ -41,7 +42,7 @@
 ## 三、常见问题（FAQ）
 
 **Q：需要管理员权限吗？**
-A：不需要。junction 在普通用户下就能创建（symlink 才需要管理员）。
+A：DSH 0.9.0+ 需要。创建 Symbolic Link 需要管理员权限或开启 Windows 开发者模式（`设置 → 隐私和安全性 → 开发者选项 → 开发人员模式`）。旧版 DSH 可用 junction（不需要管理员权限），但 0.9.0+ 不再接受 junction。
 
 **Q：会丢数据吗？**
 A：流程是"先备份 → 复制 → 校验 100% 一致 → 才改名原目录"，任何一步失败都不会动原数据；建链接失败会自动回滚。

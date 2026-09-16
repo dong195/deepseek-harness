@@ -3,9 +3,10 @@
 DSH Desktop 数据迁移到数据盘 —— 一键脚本（傻瓜式）
 
 .DESCRIPTION
-把 DSH 桌面端数据从 C 盘迁移到数据盘（junction 方式，应用无感知），
+把 DSH 桌面端数据从 C 盘迁移到数据盘（Symbolic Link 方式，应用无感知），
 目标盘自动选择（优先 D 盘，否则剩余空间最大的非系统盘），目标文件夹自动创建。
 全程逐步确认；失败自动回滚；不删任何数据（清理备份需单独 -Cleanup）。
+DSH 0.9.0+ 要求 Symbolic Link（Junction 不再被接受）。脚本自动检测开发者模式状态。
 
 用法（在 PowerShell 窗口运行）：
   右击本文件 → 使用 PowerShell 运行
@@ -19,7 +20,7 @@ DSH Desktop 数据迁移到数据盘 —— 一键脚本（傻瓜式）
 注意：
   1. 迁移前请先托盘图标右键退出 DSH（脚本也会自动检测并阻止）。
   2. 目标盘必须为本机 NTFS 分区（不能是 FAT32/移动盘/网络盘）。
-  3. 不需要管理员权限。
+  3. 创建 Symbolic Link 需要管理员权限或开启 Windows 开发者模式。
 #>
 [CmdletBinding()]
 param(
@@ -66,6 +67,44 @@ function Test-DshRunning {
     return [bool](Get-Process | Where-Object { $_.Name -match 'dsh|deepseek|harness' })
 }
 
+function Test-DevMode {
+    try {
+        $val = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock" -ErrorAction SilentlyContinue).AllowDevelopmentWithoutDevLicense
+        return ($val -eq 1)
+    } catch { return $false }
+}
+
+function Test-IsAdmin {
+    $id = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    $p = New-Object System.Security.Principal.WindowsPrincipal($id)
+    return $p.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function New-DirLink {
+    param([string]$Path, [string]$Target)
+    # Try SymbolicLink first (0.9.0+), fall back to Junction (old versions)
+    try {
+        New-Item -ItemType SymbolicLink -Path $Path -Target $Target -ErrorAction Stop | Out-Null
+        return $true
+    } catch {
+        Write-Warn "创建 SymbolicLink 失败（$($_.Exception.Message)），尝试 Junction..."
+        try {
+            New-Item -ItemType Junction -Path $Path -Target $Target -ErrorAction Stop | Out-Null
+            Write-Warn "已创建 Junction（DSH 0.9.0+ 不接受，请开启开发者模式后重新运行）"
+            return $true
+        } catch {
+            return $false
+        }
+    }
+}
+
+function Get-LinkType {
+    param([string]$Path)
+    $item = Get-Item $Path -Force -ErrorAction SilentlyContinue
+    if ($item -and $item.LinkType) { return $item.LinkType }
+    return $null
+}
+
 function Invoke-RoboCopy ($s, $d, [switch]$ListOnly) {
     $a = @($s, $d, '/E', '/COPY:DAT', '/R:3', '/W:5', '/XJ', '/NFL', '/NDL', '/NJH', '/NJS')
     if ($ListOnly) { $a += '/L' }
@@ -80,6 +119,11 @@ if ($Check) {
     $item = Get-Item $src -Force -ErrorAction SilentlyContinue
     if ($item -and $item.LinkType) { Write-Warn "源目录已是链接: $($item.LinkType) -> $($item.Target)（说明已迁移过）" }
     Write-Info "进程状态: $(if (Test-DshRunning) { 'DSH 正在运行（迁移前需退出）' } else { '未检测到 DSH 进程 ✓' })"
+    $devMode = Test-DevMode
+    $isAdmin = Test-IsAdmin
+    if ($devMode) { Write-Info "开发者模式: 已开启 ✓（可创建 SymbolicLink）" }
+    elseif ($isAdmin) { Write-Info "管理员权限: 是 ✓（可创建 SymbolicLink）" }
+    else { Write-Warn "开发者模式: 未开启，管理员权限: 否。创建 SymbolicLink 会失败，请先开启开发者模式（设置 → 隐私和安全性 → 开发者选项）或以管理员身份运行" }
     $dst = Get-DstPath
     if ($dst) {
         Write-Info "自动选择的目标: $dst"
@@ -129,8 +173,9 @@ if ($Cleanup) {
 if ($Rollback) {
     Write-Info "=== 回滚模式 ==="
     $item = Get-Item $src -Force -ErrorAction SilentlyContinue
-    if ($item -and $item.LinkType -eq 'Junction') {
-        if (Ask-Yes "将删除链接 $src 并把 $srcOld 还原回去。继续？") {
+    $linkT = Get-LinkType $src
+    if ($item -and $linkT) {
+        if (Ask-Yes "将删除链接（$linkT）$src 并把 $srcOld 还原回去。继续？") {
             cmd /c rmdir "$src"
             Write-Ok "链接已删除（数据盘内容未动）"
             if (Test-Path $srcOld) { Rename-Item $srcOld "dsh-desktop"; Write-Ok "原目录已还原" }
@@ -148,13 +193,22 @@ Write-Info "=== DSH 数据迁移到数据盘（一键流程）==="
 # 前置检查
 if (Test-DshRunning) { Write-Fatal "检测到 DSH 正在运行！请先托盘图标右键→退出，再运行本脚本" }
 
+$devMode = Test-DevMode
+$isAdmin = Test-IsAdmin
+if (-not $devMode -and -not $isAdmin) {
+    Write-Warn "未开启开发者模式且非管理员权限，创建 SymbolicLink 可能失败"
+    Write-Warn "建议：开启 Windows 开发者模式（设置 → 隐私和安全性 → 开发者选项）或以管理员身份运行此脚本"
+    if (-not (Ask-Yes "仍然继续？（Junction 可作为旧版 DSH 的兼容方案，0.9.0+ 不接受）")) { exit 0 }
+}
+
 $dst = Get-DstPath
 if (-not $dst) { Write-Fatal "未找到合适数据盘（非系统盘、剩余>20GB），请用 -Target 指定，例如 -Target `"E:\dsh-data\dsh-desktop`"" }
 $ntfs = Test-NtfsDrive $dst
 if ($ntfs -eq $false) { Write-Fatal "目标盘不是 NTFS（$dst），请换盘或指定 -Target" }
 
 $item = Get-Item $src -Force -ErrorAction SilentlyContinue
-if ($item -and $item.LinkType -eq 'Junction') { Write-Fatal "检测到已迁移过（$src 已是链接）。如需回滚请用 -Rollback" }
+$existingLinkType = Get-LinkType $src
+if ($item -and $existingLinkType) { Write-Fatal "检测到已迁移过（$src 已是 $existingLinkType 链接）。如需回滚请用 -Rollback" }
 if (-not (Test-Path $src)) { Write-Fatal "源目录不存在：$src" }
 
 Write-Info "源:   $src"
@@ -198,19 +252,21 @@ Get-ChildItem "$src\harness\sessions" -Recurse -File -Filter *.zstd -ErrorAction
 Write-Ok "校验通过"
 
 # 第 4 步：改名 + 建链接
-Confirm-Step "校验通过。将执行：改名 dsh-desktop → dsh-desktop.old，再创建 junction。继续？"
+Confirm-Step "校验通过。将执行：改名 dsh-desktop → dsh-desktop.old，再创建 Symbolic Link。继续？"
 Rename-Item $src "dsh-desktop.old"
 Write-Ok "原目录已改名 $srcOld"
-try {
-    New-Item -ItemType Junction -Path $src -Target $dst | Out-Null
-} catch {
+$linkOk = New-DirLink -Path $src -Target $dst
+if (-not $linkOk) {
     Write-Warn "创建链接失败，正在自动回滚改名…"
     if (Test-Path $srcOld) { Rename-Item $srcOld "dsh-desktop" }
-    Write-Fatal "已回滚。原因：$($_.Exception.Message)"
+    Write-Fatal "已回滚。原因：无法创建链接（请确认开发者模式已开启或以管理员身份运行）"
 }
 $verify = Get-Item $src -Force
-if ($verify.LinkType -ne 'Junction') { Write-Fatal "链接验证失败（LinkType=$($verify.LinkType)）" }
-Write-Ok "链接创建成功: $src -> $dst"
+$verifyType = $verify.LinkType
+Write-Ok "链接创建成功: $src -> $dst（类型: $verifyType）"
+if ($verifyType -eq 'Junction') {
+    Write-Warn "当前创建的是 Junction，DSH 0.9.0+ 不接受此类型。如需 Symbolic Link，请开启开发者模式后重新运行。"
+}
 
 $scriptName = $MyInvocation.MyCommand.Name
 Write-Info ""

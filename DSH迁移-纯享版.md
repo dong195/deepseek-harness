@@ -63,9 +63,14 @@ Rename-Item $src "dsh-desktop.old"
 
 ## 第 6 步：建立链接（关键，顺序不能反）
 
+> DSH 0.9.0+ 要求 Symbolic Link（不接受 Junction）。创建 Symbolic Link 需要管理员权限或开启 Windows 开发者模式。
+> 如未开启开发者模式，请先在管理员 PowerShell 中执行：
+> `Set-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock" -Name AllowDevelopmentWithoutDevLicense -Value 1 -Type DWord`
+> 或者用 `New-Item -ItemType Junction` 作为兼容方案（旧版 DSH 可用，0.9.0+ 会报错）。
+
 ```powershell
-New-Item -ItemType Junction -Path $src -Target $dst
-Get-Item $src | Select LinkType, Target   # 必须显示 LinkType=Junction
+New-Item -ItemType SymbolicLink -Path $src -Target $dst
+Get-Item $src | Select LinkType, Target   # 必须显示 LinkType=SymbolicLink
 ```
 
 ## 第 7 步：重启 DSH，验证写入已走数据盘
@@ -88,7 +93,7 @@ Remove-Item $backup -Recurse -Force
 
 ```powershell
 $proc = Get-Process | Where-Object { $_.Name -match 'dsh|deepseek|harness' } | Select-Object -First 1
-$dshApp = if ($proc -and $proc.Path) { Join-Path (Split-Path $proc.Path -Parent) 'resources\app' } else { "C:\Program Files\DSH Desktop\resources\app" }
+$dshApp = if ($proc -and $proc.Path) { Join-Path (Split-Path $proc.Path -Parent) 'resources\app' } else { "D:\DSH\DSH Desktop\resources\app" }
 $env:DSH_HOME = "$env:APPDATA\dsh-desktop\harness"
 cd "$env:APPDATA\dsh-desktop\harness\profiles\web"
 $env:PATH = "$env:PATH;$env:APPDATA\dsh-desktop\harness\.desktop-bin"
@@ -103,7 +108,8 @@ $env:NO_COLOR = "1"
 ## 解释（为什么这么做 / 为什么之前会失败）
 
 ### 原理
-- **junction（目录联接）**：把 C 盘原路径"变成"一个指向数据盘的链接，应用无感知，数据物理上全在数据盘。不需要管理员权限（symlink 才需要）。
+- **Symbolic Link（符号链接）**：把 C 盘原路径"变成"一个指向数据盘的链接，应用无感知，数据物理上全在数据盘。需要管理员权限或开启 Windows 开发者模式。DSH 0.9.0+ 要求 Symbolic Link（Junction 不再被接受）。
+- **junction（目录联接）**：旧版 DSH 可用，不需要管理员权限。0.9.0+ 不再接受，会报 `EPERM: operation not permitted, symlink` 或 `exists and is not a symlink` 错误。
 - **为什么先复制再改名再建链接**：建链接时原路径必须不存在；把原目录改名成 `.old` 只是让位，不是删除，随时能回滚。
 - **为什么必须退出应用再操作**：会话文件 `session.jsonl.zstd` 实时写入，运行中复制会拿到半截文件 = 损坏（这是"每次迁移都损坏"的真正原因）。
 
@@ -114,11 +120,13 @@ $env:NO_COLOR = "1"
 - 第 8 步删的是 `.old`（旧数据）和备份，**链接本身永远保留**。
 
 ### 常见坑
-1. **`mklink` 在 PowerShell 里不识别**（它是 cmd 的命令）→ 一律用 `New-Item -ItemType Junction`。
+1. **`mklink` 在 PowerShell 里不识别**（它是 cmd 的命令）→ 一律用 `New-Item -ItemType SymbolicLink`（0.9.0+）或 `New-Item -ItemType Junction`（旧版）。
 2. **禁止一行式长命令**（用 `;` 串）：上一步失败也会继续执行，容易把数据目录搬空却没建成链接。
 3. **Explorer 里不要剪切/删除那个链接目录**——会穿透链接把数据盘内容删掉；删链接用 `cmd /c rmdir`。
 4. **备份/同步工具操作该目录必须带 `/XJ`**，否则可能顺着链接递归删除。
-5. **插件市场安装失败的三重原因**：
+5. **DSH 0.9.0+ 不再接受 Junction**：旧版迁移用的 junction，升级 0.9.0 后会报 `EPERM: operation not permitted, symlink` 或 `exists and is not a symlink or dsh-managed module proxy`。修复方法：开启开发者模式，删除旧 junction，用 `New-Item -ItemType SymbolicLink` 重建。
+6. **更新后安装路径可能变化**：DSH 更新可能装到不同路径（如 `D:\DSH\DSH Desktop` 而非 `D:\DSH Desktop`），导致旧的内部 symlink 全部失效。修复方法：删除 `profiles\node_modules` 后按新安装路径重建全部 symlink。
+7. **插件市场安装失败的三重原因**：
    - pnpm store 里包下载残缺（首次下载中断留下的坏缓存）→ 重跑会自动重新下载；
    - 手动 `pnpm add` 不会注册到 `dsh.profile.bundles`（加载清单）→ 必须用 `dsh plugin add` 命令装；
    - 终端里没有 `DSH_HOME` 时 CLI 会装到 `~\.dsh` 幽灵目录 → 先 `$env:DSH_HOME = "$env:APPDATA\dsh-desktop\harness"` 再装。
@@ -132,10 +140,11 @@ $env:NO_COLOR = "1"
 ## 文件安置速查（这些文件都在哪、叫什么）
 
 **迁移后（正式数据）**
-- `$env:APPDATA\dsh-desktop` → 现在是一个 **junction 链接**，指向数据盘
+- `$env:APPDATA\dsh-desktop` → 现在是一个 **Symbolic Link**（0.9.0+）或 **junction**（旧版），指向数据盘
 - 数据物理位置：`<数据盘>:\dsh-data\dsh-desktop\`
   - `harness\sessions\*.jsonl.zstd`＝会话记忆 ｜ `harness\storages\`＝长期记忆
   - `harness\profiles\web\`＝插件 profile（package.json、node_modules）
+  - `harness\profiles\node_modules\`＝内部 symlink 兜底层（指向应用安装目录的 node_modules）
   - `Cache\`、`GPUCache\` 等＝壳缓存（可随时删）
 
 **待清理（48 小时后删）**

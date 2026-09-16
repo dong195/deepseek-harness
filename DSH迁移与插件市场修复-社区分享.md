@@ -21,22 +21,26 @@ $env:APPDATA\dsh-desktop        （即 C:\Users\你的用户名\AppData\Roaming\
 
 目标：**让这些数据物理上只占数据盘，C 盘路径保持不变（应用无感知），未来增长全部落在数据盘**。
 
-**为什么用 junction 而不是"迁移 + 改配置"：**
+**为什么用 Symbolic Link（0.9.0+）或 junction（旧版）而不是"迁移 + 改配置"：**
 - DSH 的数据目录是写死的，`settings.yaml` 里没有改路径的选项，没有"配置文件搬家"这条路。
-- junction（目录联接）透明、可回滚、无需管理员权限，是唯一稳妥方案。
+- Symbolic Link 透明、可回滚，DSH 0.9.0+ 要求此类型；旧版可用 junction（无需管理员权限，但 0.9.0+ 不再接受）。
+- 创建 Symbolic Link 需要管理员权限或开启 Windows 开发者模式（`设置 → 隐私和安全性 → 开发者选项 → 开发人员模式`）。
 
 ---
 
 ## 二、关键概念（30 秒科普）
 
-| 项目 | junction（目录联接） | 符号链接（symlink） |
+| 项目 | junction（目录联接） | Symbolic Link（符号链接） |
 |---|---|---|
 | PowerShell 命令 | `New-Item -ItemType Junction` | `New-Item -ItemType SymbolicLink` |
 | 需要管理员？ | **否** | 是（或开启开发者模式） |
 | 跨卷（C→D）？ | 是 | 是 |
 | 应用感知？ | 完全无感知 | 完全无感知 |
+| DSH 0.9.0+ | **不接受**（报 EPERM 或 not a symlink） | **接受** |
+| Node.js `fs.lstat().isSymbolicLink()` | false | true |
 
-> ⚠️ `mklink` 是 **cmd.exe 的内置命令，PowerShell 里不识别**！在 PowerShell 中请一律用 `New-Item -ItemType Junction`。
+> ⚠️ `mklink` 是 **cmd.exe 的内置命令，PowerShell 里不识别**！在 PowerShell 中用 `New-Item -ItemType SymbolicLink`（0.9.0+）或 `New-Item -ItemType Junction`（旧版）。
+> ⚠️ **DSH 0.9.0+ 严格要求 Symbolic Link**：harness 的 `healProfilesModuleFallback` 用 Node.js `fs.symlinkSync()` 创建链接，检测时 `fs.lstat().isSymbolicLink()` 对 Junction 返回 false，对 Symbolic Link 返回 true。即使 Junction 功能上等效，DSH 仍会认为"链接不存在"并尝试重新创建，遇到已存在的 Junction 就报错。
 
 **为什么不能在运行中迁移：** `session.jsonl.zstd` 是实时写入的压缩会话文件，运行中复制 = 拿到半截 zstd 帧 = 打不开（"文件损坏"的经典原因）。
 
@@ -108,13 +112,19 @@ Rename-Item $src "dsh-desktop.old"
 Test-Path "$env:APPDATA\dsh-desktop.old"   # 应为 True
 ```
 
-### 第 6 步：建立 junction（关键一步）
+### 第 6 步：建立 Symbolic Link（关键一步）
+
+> DSH 0.9.0+ 要求 Symbolic Link。创建前需开启 Windows 开发者模式（`设置 → 隐私和安全性 → 开发者选项 → 开发人员模式`），或在管理员 PowerShell 中执行：
+> `Set-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock" -Name AllowDevelopmentWithoutDevLicense -Value 1 -Type DWord`
+
 ```powershell
-New-Item -ItemType Junction -Path $src -Target $dst
+New-Item -ItemType SymbolicLink -Path $src -Target $dst
 # 验证：
 Get-Item $src | Select LinkType, Target
-# 必须显示 LinkType=Junction，Target=你选的数据盘路径
+# 必须显示 LinkType=SymbolicLink，Target=你选的数据盘路径
 ```
+
+> 旧版 DSH 用户可用 `New-Item -ItemType Junction` 替代（不需要管理员权限），但 0.9.0+ 不再接受。
 
 ### 第 7 步：重启 DSH 验证
 1. 启动 DSH，确认历史会话、记忆都在。
@@ -142,13 +152,18 @@ Remove-Item $backup -Recurse -Force
 
 ### 坑 2：`mklink` 在 PowerShell 里不识别 → 链接没建成，破坏步骤照跑
 - 现象：报"无法将 mklink 识别为 cmdlet"；如果命令用 `;` 串起来，后续改名/删除照常执行 → 数据目录被搬空却无链接。
-- 教训：**PowerShell 用 `New-Item -ItemType Junction`**；**禁止一行式长命令**（`;` 链不会在失败时中止）。
+- 教训：**PowerShell 用 `New-Item -ItemType SymbolicLink`**（0.9.0+）或 `New-Item -ItemType Junction`（旧版）；**禁止一行式长命令**（`;` 链不会在失败时中止）。
+
+### 坑 2.5：DSH 0.9.0+ 不再接受 Junction（升级后集中爆发）
+- 现象：升级 0.9.0 后启动报 `EPERM: operation not permitted, symlink 'D:\...\node_modules\@deepseek-ai\dsh' -> 'C:\...\profiles\node_modules\@deepseek-ai\dsh'` 或 `exists and is not a symlink or dsh-managed module proxy`。
+- 根因：DSH 0.9.0 的 `healProfilesModuleFallback` 用 Node.js `fs.symlinkSync()` 创建链接，检测时 `fs.lstat().isSymbolicLink()` 对 Junction 返回 false。即使 Junction 功能上等效，DSH 仍会认为"链接不存在"并尝试重新创建，遇到已存在的 Junction 就报错。
+- 修复：开启 Windows 开发者模式 → 删除 `profiles\node_modules` 下所有旧 junction → 用 `New-Item -ItemType SymbolicLink` 按新安装路径重建全部链接。
 
 ### 坑 3：无备份、无校验就动原目录
 - 教训：复制后必须先做差异比对 100% 通过，才允许改名原目录。
 
-### 坑 4：Explorer 对 junction 目录做剪切/删除 → 穿透删掉数据盘内容
-- 教训：删除链接用 `cmd /c rmdir`（只删链接）；备份工具/`robocopy /MIR` 必须带 `/XJ`。
+### 坑 4：Explorer 对链接目录做剪切/删除 → 穿透删掉数据盘内容
+- 教训：删除链接用 `cmd /c rmdir`（只删链接，不动数据）；备份工具/`robocopy /MIR` 必须带 `/XJ`。
 
 ### 坑 5：插件市场安装失败（与迁移无关，但迁移后集中爆发）
 - 现象：点安装 → 报 `dsh: pnpm failed in profile directory ...`。
@@ -159,7 +174,7 @@ Remove-Item $backup -Recurse -Force
   ```powershell
   # ① 自动定位 DSH 安装目录（若探测失败，把下面 else 里的路径改成你自己的）
   $proc = Get-Process | Where-Object { $_.Name -match 'dsh|deepseek|harness' } | Select-Object -First 1
-  $dshApp = if ($proc -and $proc.Path) { Join-Path (Split-Path $proc.Path -Parent) 'resources\app' } else { "C:\Program Files\DSH Desktop\resources\app" }
+  $dshApp = if ($proc -and $proc.Path) { Join-Path (Split-Path $proc.Path -Parent) 'resources\app' } else { "D:\DSH\DSH Desktop\resources\app" }
   "DSH 安装目录: $dshApp"
 
   # ② 设置 DSH_HOME（关键！否则会装进 ~\.dsh 幽灵 profile）并安装
@@ -171,13 +186,13 @@ Remove-Item $backup -Recurse -Force
   & "$dshApp\node_modules\node\bin\node.exe" "$dshApp\node_modules\@deepseek-ai\dsh\lib\bin.js" plugin --profile web add --save-exact dshmarket@1.9.0
   ```
   然后重启 DSH。
-- 顺带知识：**pnpm v10 在 Windows 上用 junction（而非 symlink）创建 store 项目链接，不需要管理员权限**；安装时的 `missing peer @deepseek-ai/cordis` 警告可忽略——运行时由 `profiles\node_modules` 的兜底层解析到应用内置的 cordis（4.0.1）。
+- 顺带知识：**pnpm v10 在 Windows 上用 junction 创建 store 项目链接**（不需要管理员权限）；但 **DSH 0.9.0+ 的 `healProfilesModuleFallback` 要求 Symbolic Link**，因此 `profiles\node_modules` 兜底层必须用 symlink 而非 junction。安装时的 `missing peer @deepseek-ai/cordis` 警告可忽略——运行时由 `profiles\node_modules` 的兜底层解析到应用内置的 cordis。
 
 ---
 
 ## 五、迁移成功的判据（自检清单）
 
-- [ ] `LinkType = Junction`，`Target` 指向你的数据盘
+- [ ] `LinkType = SymbolicLink`（0.9.0+）或 `Junction`（旧版），`Target` 指向你的数据盘
 - [ ] C 盘路径视图与数据盘目标视图完全一致（无"脑裂"——应用没有在 C 盘重建空目录）
 - [ ] 会话文件通过 C 路径和数据盘路径看到的是**同一物理文件**（Length / LastWriteTime 一致）
 - [ ] 应用重启后历史会话、记忆完整
@@ -189,9 +204,11 @@ Remove-Item $backup -Recurse -Force
 
 1. **任何备份/同步工具**操作 C 盘那个目录时，务必带 `/XJ`（防穿透递归删掉数据盘内容）。
 2. **Explorer 里不要对该目录做剪切/删除**。
-3. **每次 dsh-desktop 升级后**复查链接是否还在：
+3. **每次 dsh-desktop 升级后**复查链接是否还在、安装路径是否变化：
    ```powershell
    Get-Item "$env:APPDATA\dsh-desktop" | Select LinkType, Target
+   # 如果升级后报 EPERM 或 not a symlink 错误，说明安装路径变了或 junction 需要改为 symlink
+   # 参见坑 2.5 的修复方法
    ```
 4. 回滚方案（任何时候可用；新窗口也能直接跑）：
    ```powershell
@@ -218,12 +235,12 @@ Remove-Item $backup -Recurse -Force
 
 | 位置 | 是什么 |
 |---|---|
-| `$env:APPDATA\dsh-desktop` | **junction 链接**（不是真实目录），指向数据盘 |
+| `$env:APPDATA\dsh-desktop` | **Symbolic Link**（0.9.0+）或 **junction**（旧版），指向数据盘 |
 | `<数据盘>:\dsh-data\dsh-desktop\` | 数据**物理存放地**（即链接的 Target） |
 | `…\harness\sessions\` | 会话记忆：`*.jsonl.zstd`（每个会话一个压缩文件） |
 | `…\harness\storages\` | 长期记忆存储 |
 | `…\harness\profiles\web\` | web 插件 profile：`package.json`、`node_modules\`、已装插件 |
-| `…\harness\profiles\node_modules\` | 插件依赖兜底层（一堆指向应用内置包的 junction） |
+| `…\harness\profiles\node_modules\` | 插件依赖兜底层（一堆指向应用安装目录的 symlink；0.9.0+ 必须是 symlink，junction 会报错） |
 | `…\Cache` / `…\GPUCache` 等 | 壳缓存（有上限、可随时删） |
 
 > 使用中你看到的路径永远是 `$env:APPDATA\dsh-desktop\...`（C 盘路径不变），实际读写都发生在 `<数据盘>:\dsh-data\dsh-desktop\...`。
